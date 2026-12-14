@@ -187,11 +187,15 @@ fn refresh_look(l: &mut Look) {
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
-    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    let figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
-    })
+    });
+    if let Some(f) = figures {
+        latch_auto_drop(f.budget);
+    }
+    figures
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -207,16 +211,34 @@ pub(crate) fn figures() -> Option<Figures> {
 /// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
 /// levels through its own jobs and sets its own views. Textures loaded
 /// whole with their resource have no bands and keep every level.
-static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+/// [`AUTO`]: the player left it at default, and [`auto_drop`] holds.
+static TEXTURE_DROP: AtomicU64 = AtomicU64::new(AUTO);
+
+/// [`TEXTURE_DROP`] with the player's texture detail left at default.
+const AUTO: u64 = u64::MAX;
+
+/// The texture detail a default takes on this card, fixed at the first
+/// figures of the run ([`latch_auto_drop`]); [`UNKNOWN`] before them.
+static AUTO_DROP: AtomicU64 = AtomicU64::new(UNKNOWN);
+
+/// [`AUTO_DROP`] before the system reports a budget.
+const UNKNOWN: u64 = u64::MAX;
 
 /// Whether the title's band choice is the layer's (`stream_band` placed).
 static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The player's texture detail: `levels` below the title's choice.
-pub fn ask_texture_drop(levels: u32) {
-    let levels = levels.min(MOST_TEXTURE_DROP);
-    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
-        tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
+/// The player's texture detail: `levels` below the title's choice, or
+/// `None` for the default, which takes [`auto_drop`] on this card.
+pub fn ask_texture_drop(levels: Option<u32>) {
+    let stored = levels.map_or(AUTO, |l| u64::from(l.min(MOST_TEXTURE_DROP)));
+    if TEXTURE_DROP.swap(stored, Relaxed) != stored {
+        match levels {
+            Some(_) => tracing::info!("card memory: streamed textures {stored} levels below the title's choice"),
+            None => tracing::info!(
+                "card memory: texture detail at default: {} levels below the title's choice on this card",
+                texture_drop()
+            ),
+        }
     }
 }
 
@@ -224,10 +246,57 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
+/// The budget under which a default texture detail takes textures
+/// [`MOST_TEXTURE_DROP`] levels down. A 6 GB card reports a budget near
+/// 5.1 GiB and an 8 GB one near 7.1 GiB (`EIGHT_GB_BUDGET` in the tests),
+/// so this keeps the launcher's preset (`pcsetup::recommended_preset`:
+/// two levels down under 7 GB of the card's memory) for a run started
+/// without it: by `vodka.exe run`, another launcher, or a `settings.ini`
+/// left at default. With full detail such a card's streamed textures
+/// outgrow the budget, and [`Pressure`] past the card's target thins the
+/// far bands only ([`CARD_OVER_MOST`]): the rest is paged over the bus,
+/// and the card waits on it every frame.
+const LOW_BUDGET: u64 = 6 << 30;
+
+/// The levels a default texture detail takes on a card whose budget is
+/// `budget` bytes: [`MOST_TEXTURE_DROP`] under [`LOW_BUDGET`], else none.
+pub(crate) const fn auto_drop_for(budget: u64) -> u32 {
+    if budget != 0 && budget < LOW_BUDGET { MOST_TEXTURE_DROP } else { 0 }
+}
+
+/// Fixes [`AUTO_DROP`] at the first budget the system reports: once a run,
+/// so a budget that moves (other programs on the card) never flips the
+/// detail of textures already streamed.
+fn latch_auto_drop(budget: u64) {
+    if budget == 0 || AUTO_DROP.load(Relaxed) != UNKNOWN {
+        return;
+    }
+    let levels = auto_drop_for(budget);
+    if AUTO_DROP.compare_exchange(UNKNOWN, u64::from(levels), Relaxed, Relaxed).is_ok() && levels > 0 {
+        tracing::info!(
+            budget_mb = budget >> 20,
+            low_budget_mb = LOW_BUDGET >> 20,
+            "card memory: a small budget; with the texture detail at default, streamed textures are {levels} levels \
+             below the title's choice (texture_detail = full keeps them)"
+        );
+    }
+}
+
+/// The levels a default texture detail takes: 0 until the budget is known.
+fn auto_drop() -> u32 {
+    match AUTO_DROP.load(Relaxed) {
+        UNKNOWN => 0,
+        levels => levels as u32,
+    }
+}
+
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    match TEXTURE_DROP.load(Relaxed) {
+        AUTO => auto_drop(),
+        levels => levels as u32,
+    }
 }
 
 /// The levels below the title's choice for a texture the title put in
@@ -551,10 +620,12 @@ pub fn texture_drop_placed() {
 
 /// The texture detail's line for the menu: empty when it takes effect.
 pub fn texture_drop_status() -> String {
-    if TEXTURE_DROP_PLACED.load(Relaxed) {
-        String::new()
-    } else {
-        "not in effect: the title's band choice is not the layer's on this build".to_owned()
+    if !TEXTURE_DROP_PLACED.load(Relaxed) {
+        return "not in effect: the title's band choice is not the layer's on this build".to_owned();
+    }
+    match (TEXTURE_DROP.load(Relaxed), auto_drop()) {
+        (AUTO, levels @ 1..) => format!("default on this card: {levels} levels down, for its small budget"),
+        _ => String::new(),
     }
 }
 
@@ -818,6 +889,21 @@ mod tests {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+    }
+
+    #[test]
+    fn a_default_texture_detail_drops_two_levels_on_four_and_six_gb_cards() {
+        // An RTX 2050 laptop (4 GB): DXGI's budget in its card memory summary.
+        assert_eq!(auto_drop_for(3367 << 20), MOST_TEXTURE_DROP);
+        // A 6 GB card (the budget in `MARGIN_LEAST`'s note).
+        assert_eq!(auto_drop_for(5226 << 20), MOST_TEXTURE_DROP);
+    }
+
+    #[test]
+    fn a_default_texture_detail_stays_full_from_eight_gb_and_without_figures() {
+        assert_eq!(auto_drop_for(EIGHT_GB_BUDGET), 0);
+        assert_eq!(auto_drop_for(LOW_BUDGET), 0);
+        assert_eq!(auto_drop_for(0), 0, "no budget reported: leave the title's choice");
     }
 
     #[test]

@@ -98,7 +98,8 @@ impl Target {
             Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::TextureDetail => Some("full"),
+            // `larp_gpu::cardmem::LOW_BUDGET`.
+            Target::TextureDetail => Some("2 levels down under 6 GB of budget, else full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
